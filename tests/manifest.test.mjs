@@ -166,9 +166,10 @@ check('模块 id 为 dsh-draft-optimizer', clientModule && clientModule.id === '
 
 const ReactStub = {
   createElement: (type, props, ...children) => ({ type, props, children }),
-  useState: () => [undefined, () => {}],
+  useState: (initial) => [initial, () => {}],
   useEffect: () => {},
-  useCallback: (fn) => fn
+  useCallback: (fn) => fn,
+  useRef: (initial) => ({ current: initial })
 }
 const injected = []
 const registered = []
@@ -191,13 +192,13 @@ const ctxStub = {
     }
   }
 }
+let clientApi
 if (clientModule) {
-  clientModule
-    .factory((request) => {
-      if (request === 'react') return ReactStub
-      throw new Error('unexpected require ' + request)
-    })
-    .apply(ctxStub)
+  clientApi = clientModule.factory((request) => {
+    if (request === 'react') return ReactStub
+    throw new Error('unexpected require ' + request)
+  })
+  clientApi.apply(ctxStub)
 }
 check('apply() 向两个插槽 inject', injected.length === 2 && injected.includes('conversation.composer.dock') && injected.includes('conversation.hero.options'), injected.join(','))
 check('register() 的 name 与插槽一一对应', registered.length === 2 && registered.every((r) => r.options && injected.includes(r.options.name)), registered.map((r) => r.options && r.options.name).join(','))
@@ -207,6 +208,123 @@ check('注册的是按钮组件', registered.every((r) => typeof r.component ===
 const button = registered[0] && registered[0].component
 const rendered = button ? button({ optimize: async () => ({ text: 'x' }), useInput: () => '', inputActions: { setDraft() {} }, sessionId: 'session-1' }) : undefined
 check('按钮组件可渲染为 div 容器', Boolean(rendered) && rendered.type === 'div', rendered && String(rendered.type))
+
+console.log('== 客户端两态判定 ==')
+if (clientApi && clientApi.__test) {
+  const { sameText, decide, writeRecord, readRecord, clear, sessionKey } = clientApi.__test
+  clear()
+  check('sameText 忽略 CRLF 与首尾空白', sameText('a\r\n', 'a\n'))
+  check('sameText 能识别实际改动', !sameText('a', 'a!'))
+  check('无记录时判定为优化', decide(null, 'x') === 'optimize')
+  check(
+    '草稿等于优化稿时判定为还原',
+    decide({ original: '原文', optimized: '优化稿' }, '优化稿') === 'restore'
+  )
+  check(
+    '草稿被手动改动时判定为重新优化',
+    decide({ original: '原文', optimized: '优化稿' }, '优化稿+改动') === 'optimize'
+  )
+  check('sessionId 为空时使用默认桶', sessionKey(undefined) === '__default__' && sessionKey('s1') === 's1')
+  writeRecord('s1', { original: 'a', optimized: 'b' })
+  check('记录按会话隔离', readRecord('s1') !== null && readRecord('s2') === null)
+  clear()
+}
+
+console.log('== 客户端点击交替（两态） ==')
+if (button && clientApi && clientApi.__test) {
+  const sid = 'toggle-test'
+  clientApi.__test.clear()
+  let draft = '原始提示词'
+  let version = 0
+  let writes = 0
+  const optimize = async (text) => {
+    version += 1
+    return { text: text + ' v' + version, ms: 1 }
+  }
+  const makeProps = () => {
+    const useInput = () => draft
+    useInput.getSnapshot = () => ({ draft })
+    return {
+      optimize,
+      useInput,
+      inputActions: {
+        setDraft(text) {
+          draft = text
+          writes += 1
+        }
+      },
+      sessionId: sid
+    }
+  }
+  const renderButton = () => button(makeProps())
+  const click = (ui) => ui.children[0].props.onClick()
+
+  let ui = renderButton()
+  check(
+    '初始为空心星',
+    ui.children[0].children[0].children[0].props.fill === 'none',
+    ui.children[0].children[0].children[0].props.fill
+  )
+  await click(ui)
+  check('第 1 次点击生成并替换为优化稿', draft === '原始提示词 v1' && writes === 1, draft)
+  check('第 1 次点击调用了模型', version === 1, String(version))
+
+  ui = renderButton()
+  check(
+    '优化后图标为实心星',
+    ui.children[0].children[0].children[0].props.fill === 'currentColor',
+    ui.children[0].children[0].children[0].props.fill
+  )
+  check('优化后 aria-pressed=true', ui.children[0].props['aria-pressed'] === true)
+  check('优化后 data-state=optimized', ui.children[0].props['data-state'] === 'optimized')
+
+  await click(ui)
+  check('第 2 次点击恢复原文', draft === '原始提示词' && writes === 2, draft)
+  check('第 2 次点击不调用模型', version === 1, String(version))
+
+  ui = renderButton()
+  check(
+    '恢复后图标为空心星',
+    ui.children[0].children[0].children[0].props.fill === 'none',
+    ui.children[0].children[0].children[0].props.fill
+  )
+  check('恢复后 aria-pressed=false', ui.children[0].props['aria-pressed'] === false)
+
+  await click(ui)
+  check('第 3 次点击重新生成新版本', draft === '原始提示词 v2' && writes === 3, draft)
+  check('重新优化不复用上一版', version === 2, String(version))
+  clientApi.__test.clear()
+}
+
+console.log('== 客户端等待期间改动保护 ==')
+if (button && clientApi && clientApi.__test) {
+  const sid = 'race-test'
+  clientApi.__test.clear()
+  let draft = '会等待的草稿'
+  let writes = 0
+  const optimize = async () => {
+    draft = '等待期间用户改过的草稿'
+    return { text: '模型优化结果' }
+  }
+  const useInput = () => draft
+  useInput.getSnapshot = () => ({ draft })
+  const ui = button({
+    optimize,
+    useInput,
+    inputActions: {
+      setDraft(text) {
+        draft = text
+        writes += 1
+      }
+    },
+    sessionId: sid
+  })
+  await ui.children[0].props.onClick()
+  check('等待期间草稿被改则拒绝覆盖', writes === 0, String(writes))
+  check('等待期间草稿被改则不写入记录', clientApi.__test.readRecord(sid) === null)
+  check('冲突后保留用户改动', draft === '等待期间用户改过的草稿', draft)
+  clientApi.__test.clear()
+}
 
 console.log('== 结果 ==')
 if (failures > 0) {

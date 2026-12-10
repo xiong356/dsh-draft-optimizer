@@ -6,9 +6,9 @@
 │   conversation.composer.dock → active 对话(输入框下方 dock)                │
 │   conversation.hero.options  → 新建对话(空白会话 hero 屏右侧)              │
 │   DraftOptimizerButton ── useInput(s => s.draft) 读取草稿                  │
-│        │ 点击                                                             │
-│        ▼                                                                 │
-│   call('optimize', [text, sessionId])                                    │
+│        │ 点击；records.get(sessionId) 取 {original, optimized}             │
+│        ├─ draft === optimized → setDraft(original)，删记录（还原）          │
+│        └─ 否则 → call('optimize', [text, sessionId])（生成新版本）          │
 │   ctx.get('remote.draftOptimizer')  ← Typert 网关（remote.<namespace>）    │
 └───────────────┬──────────────────────────────────────────────────────────┘
                 │ RPC（信封 {ok:true,value} | {ok:false,error:{message}}）
@@ -40,6 +40,7 @@
 
 4. **只替换不发送**：客户端成功回调调用 `inputActions.setDraft(text)`，
    不调用 `submit()`；提交前的草稿快照若与最新值不一致则放弃替换（conflict 提示）。
+   还原同样只调用 `setDraft(original)`，不发送消息。
 
 5. **严禁手动 typert.register**：typert-loader 会按 entry 挂载自动注册 `./typert`；
    手动重复注册 → “already registered” → 启动期 fiber reload → 网关 strict 定义撤回
@@ -61,3 +62,16 @@
    `cordis.patch.yml` 中该条目的 `config` 字段，`normalizeConfig` 收敛为
    `{ clarify, placeholders, identity }`；`buildUserMessage` 据此动态生成占位符/
    身份/示例规则，`cfg.clarify === false` 时跳过 `appendClarification`。
+
+9. **两态切换由“记录 + 当前草稿”推导，不存 phase（Unreleased）**：客户端内存
+   `records: Map<sessionId, { original, optimized }>`；当前是否“已优化”只看
+   `draft === optimized`（仅忽略 CRLF 与首尾空白）。用户手动改一个字，图标立即
+   回到空心星，不需要额外的 dirty 状态；记录按会话隔离、不持久化，刷新/切会话即
+   重置。手动改动时删除记录并提示“草稿已修改，可再次点击优化”，下一次点击基于
+   当前文本重新优化，绝不覆盖用户修改。
+
+10. **点击交替与竞态保护（Unreleased）**：点击时先看记录与当前草稿：相等则
+    `setDraft(original)` 还原并删除记录；否则调模型生成新版本（恢复后的下一次
+    点击必然走这里，所以每次重新优化都会重新请求，不复用旧结果）。请求返回后再
+    读一次草稿，若等待期间被改则提示 conflict 并放弃覆盖；写入草稿后的 500ms
+    窗口内忽略尚未同步的快速点击，避免“优化/还原”错位。
